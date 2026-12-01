@@ -2103,9 +2103,8 @@ tbody tr.click-row:hover td {
 .paper-root {
   position: relative;
   width: 794px;
-  height: 1123px;
   min-height: 1123px;
-  max-height: 1123px;
+  height: auto;
   padding: 44px 38px 40px;
   background: #f6f4ec !important;
   color: #122c37 !important;
@@ -3091,9 +3090,7 @@ html, body, #root, .app-shell {
 }
 
 .statement-preview .paper-root {
-  transform: scale(0.72);
-  transform-origin: top center;
-  margin-bottom: -310px;
+  zoom: 0.72;
   flex-shrink: 0;
 }
 
@@ -3422,8 +3419,7 @@ html, body, #root, .app-shell {
   }
 
   .statement-preview .paper-root {
-    transform: scale(0.38);
-    margin-bottom: -680px;
+    zoom: 0.4;
   }
 }
 

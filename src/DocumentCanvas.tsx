@@ -487,7 +487,7 @@ export function DocumentCanvas({
                 <span>AMOUNT</span>
               </div>
               <div className="paper-lines paper-receipt-items">
-                {document.items.slice(0, 3).map((item, index) => (
+                {document.items.map((item, index) => (
                   <div className="paper-line" key={item.id || index}>
                     <div className="paper-line-info">
                       <strong className="paper-line-name">{item.description}</strong>
@@ -502,11 +502,6 @@ export function DocumentCanvas({
                     <strong className="paper-line-total">{cash(item.quantity * item.unit_price)}</strong>
                   </div>
                 ))}
-                {document.items.length > 3 && (
-                  <div className="paper-receipt-more">
-                    +{document.items.length - 3} more item{document.items.length - 3 === 1 ? '' : 's'} included in order #{document.number}
-                  </div>
-                )}
               </div>
             </>
           )}
@@ -671,7 +666,52 @@ export function DocumentCanvas({
   )
 }
 
-async function renderPng(node: HTMLElement) {
+const A4_WIDTH_PX = 794
+const A4_HEIGHT_PX = 1123
+
+type PageSlice = { startY: number; endY: number; topPad: number }
+
+function computePageSlices(node: HTMLElement, fullHeight: number): PageSlice[] {
+  if (fullHeight <= A4_HEIGHT_PX + 2) {
+    return [{ startY: 0, endY: fullHeight, topPad: 0 }]
+  }
+  const nodeTop = node.getBoundingClientRect().top
+  const blocks = Array.from(
+    node.querySelectorAll<HTMLElement>(
+      '.paper-statement-entry, .paper-line, .paper-bottom-section, .paper-signature-row, .paper-footer, .paper-receipt-card, .paper-receipt-hero'
+    )
+  )
+    .map(el => {
+      const r = el.getBoundingClientRect()
+      return { top: Math.round(r.top - nodeTop), bottom: Math.round(r.bottom - nodeTop) }
+    })
+    .filter(b => b.bottom > b.top)
+    .sort((a, b) => a.top - b.top)
+
+  const slices: PageSlice[] = []
+  let cursor = 0
+  while (cursor < fullHeight && slices.length < 30) {
+    const topPad = cursor === 0 ? 0 : 28
+    const bottomPad = 24
+    const maxContent = A4_HEIGHT_PX - topPad - bottomPad
+    const limitY = cursor + maxContent
+
+    if (fullHeight - cursor <= A4_HEIGHT_PX - topPad) {
+      slices.push({ startY: cursor, endY: fullHeight, topPad })
+      break
+    }
+
+    const crossing = blocks.find(b => b.top > cursor + 24 && b.bottom > limitY)
+    let cutY = crossing && crossing.top - cursor >= 120 ? crossing.top - 10 : limitY
+    if (cutY <= cursor + 40) cutY = limitY
+
+    slices.push({ startY: cursor, endY: cutY, topPad })
+    cursor = cutY
+  }
+  return slices
+}
+
+async function renderPng(node: HTMLElement): Promise<{ dataUrl: string; fullHeight: number; slices: PageSlice[] }> {
   const { toPng } = await import('html-to-image')
   await document.fonts.ready
   await Promise.all(
@@ -692,19 +732,25 @@ async function renderPng(node: HTMLElement) {
   node.style.zIndex = 'auto'
   node.style.transform = 'none'
   node.style.margin = '0'
+  node.style.height = 'auto'
+  const fullHeight = Math.max(A4_HEIGHT_PX, Math.ceil(node.scrollHeight))
+  const slices = computePageSlices(node, fullHeight)
+  const pixelRatio = fullHeight > 3200 ? 2 : 3
   try {
-    return await toPng(node, {
-      width: 794,
-      height: 1123,
-      pixelRatio: 3,
+    const dataUrl = await toPng(node, {
+      width: A4_WIDTH_PX,
+      height: fullHeight,
+      pixelRatio,
       backgroundColor: '#f6f4ec',
       cacheBust: true,
       quality: 1,
       style: {
         transform: 'none',
         margin: '0',
+        height: `${fullHeight}px`,
       },
     })
+    return { dataUrl, fullHeight, slices }
   } finally {
     node.setAttribute('style', originalStyle)
   }
@@ -741,7 +787,7 @@ async function makeExport(
     throw new Error('Could not prepare the document preview.')
   }
   try {
-    const dataUrl = await renderPng(node)
+    const { dataUrl, fullHeight, slices } = await renderPng(node)
     const filename = payment ? payment.number : documentData?.number || 'customer-statement'
     if (format === 'png') {
       saveDataUrl(dataUrl, `NexTone_${filename}.png`)
@@ -757,7 +803,36 @@ async function makeExport(
     })
     const a4WidthPt = pdf.internal.pageSize.getWidth()
     const a4HeightPt = pdf.internal.pageSize.getHeight()
-    pdf.addImage(dataUrl, 'PNG', 0, 0, a4WidthPt, a4HeightPt, undefined, 'FAST')
+
+    if (fullHeight <= A4_HEIGHT_PX + 2 || slices.length <= 1) {
+      pdf.addImage(dataUrl, 'PNG', 0, 0, a4WidthPt, a4HeightPt, undefined, 'FAST')
+      pdf.save(`NexTone_${filename}.pdf`)
+      return
+    }
+
+    const img = new Image()
+    img.src = dataUrl
+    await img.decode()
+    const scale = img.naturalWidth / A4_WIDTH_PX
+    const canvas = window.document.createElement('canvas')
+    canvas.width = img.naturalWidth
+    canvas.height = Math.round(A4_HEIGHT_PX * scale)
+    const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('Could not prepare multi-page PDF canvas.')
+
+    slices.forEach((slice, index) => {
+      ctx.fillStyle = '#f6f4ec'
+      ctx.fillRect(0, 0, canvas.width, canvas.height)
+      const srcY = Math.round(slice.startY * scale)
+      const srcH = Math.min(img.naturalHeight - srcY, Math.round((slice.endY - slice.startY) * scale))
+      const destY = Math.round(slice.topPad * scale)
+      if (srcH > 0) {
+        ctx.drawImage(img, 0, srcY, img.naturalWidth, srcH, 0, destY, canvas.width, srcH)
+      }
+      if (index > 0) pdf.addPage()
+      pdf.addImage(canvas.toDataURL('image/png'), 'PNG', 0, 0, a4WidthPt, a4HeightPt, undefined, 'FAST')
+    })
+
     pdf.save(`NexTone_${filename}.pdf`)
   } finally {
     reactRoot.unmount()
